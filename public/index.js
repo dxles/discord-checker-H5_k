@@ -142,6 +142,28 @@
     }
   });
 
+  $('#testProxiesBtn')?.addEventListener('click', async () => {
+    if (!getKey()) return openDlg();
+    const btn = $('#testProxiesBtn');
+    btn.disabled = true;
+    if ($('#proxyMsg')) $('#proxyMsg').textContent = 'Pinging proxies & pruning dead ones (~10s)...';
+    try {
+      const d = await api('proxies/test', 'POST', { concurrency: 160, timeoutMs: 1400 });
+      const fresh = await api('proxies');
+      if ($('#proxyRaw')) $('#proxyRaw').value = fresh.raw || '';
+      $('#proxyBadge').textContent = `PROXIES: ${d.alive}`;
+      if ($('#proxyMsg')) {
+        const speedInfo = d.fastestMs !== null ? ` | fastest: ${d.fastestMs}ms` : '';
+        $('#proxyMsg').textContent = `Done in ${(d.elapsedMs / 1000).toFixed(1)}s: ${d.alive} alive, ${d.removed} removed${speedInfo}`;
+      }
+    } catch (e) {
+      if ($('#proxyMsg')) $('#proxyMsg').textContent = e.message;
+    } finally {
+      btn.disabled = false;
+      setTimeout(() => { if ($('#proxyMsg')) $('#proxyMsg').textContent = ''; }, 5000);
+    }
+  });
+
   $('#genBtn')?.addEventListener('click', () => {
     const mode = $('#genMode').value;
     const count = Math.min(2000, Math.max(1, parseInt($('#genCount').value, 10) || 25));
