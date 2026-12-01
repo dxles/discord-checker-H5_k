@@ -195,19 +195,24 @@ function getKeys() {
   return JSON.parse(fs.readFileSync(full, 'utf8'));
 }
 
-function buildAgents(raw) {
-  if (!raw) return { httpAgent: null, httpsAgent: null };
-  let target = raw;
-  if (!/^(https?|socks[45]):\/\//i.test(raw)) {
-    const parts = raw.split(':');
+function parseProxyTarget(raw) {
+  let target = String(raw || '').trim();
+  if (!/^(https?|socks[45]):\/\//i.test(target)) {
+    const parts = target.split(':');
     if (parts.length === 4) {
       target = `http://${encodeURIComponent(parts[2])}:${encodeURIComponent(parts[3])}@${parts[0]}:${parts[1]}`;
     } else if (parts.length === 2) {
       target = `http://${parts[0]}:${parts[1]}`;
     }
   }
+  return target;
+}
+
+function buildAgents(raw) {
+  if (!raw) return { httpAgent: null, httpsAgent: null };
+  const target = parseProxyTarget(raw);
   if (/^socks/i.test(target)) {
-    const sock = new SocksProxyAgent(target, { timeout: 7000 });
+    const sock = new SocksProxyAgent(target, { timeout: 3500 });
     return { httpAgent: sock, httpsAgent: sock };
   }
   return {
@@ -229,6 +234,76 @@ function pickProxy(list) {
     }
   }
   return pool[proxyCursor++ % pool.length];
+}
+
+async function probeSingleProxy(raw, timeoutMs = 1400) {
+  const start = Date.now();
+  const target = parseProxyTarget(raw);
+
+  try {
+    if (/^socks/i.test(target)) {
+      const agent = new SocksProxyAgent(target, { timeout: timeoutMs });
+      const res = await axios.get('http://1.1.1.1', {
+        proxy: false,
+        httpAgent: agent,
+        httpsAgent: agent,
+        timeout: timeoutMs,
+        maxRedirects: 0,
+        validateStatus: (s) => s >= 200 && s < 500
+      });
+      if (typeof agent.destroy === 'function') agent.destroy();
+      return { raw, ok: res.status > 0, ms: Date.now() - start };
+    }
+
+    const agent = new HttpProxyAgent(target);
+    const res = await axios.get('http://1.1.1.1', {
+      proxy: false,
+      httpAgent: agent,
+      timeout: timeoutMs,
+      maxRedirects: 0,
+      validateStatus: (s) => s >= 200 && s < 500
+    });
+    if (typeof agent.destroy === 'function') agent.destroy();
+    return { raw, ok: res.status > 0, ms: Date.now() - start };
+  } catch {
+    return { raw, ok: false, ms: timeoutMs };
+  }
+}
+
+async function runFastProxyPrune({ concurrency = 160, timeoutMs = 1400, maxBudgetMs = 9500 } = {}) {
+  const list = getProxies();
+  if (!list.length) {
+    return { ok: true, before: 0, alive: 0, removed: 0, fastestMs: null, elapsedMs: 0 };
+  }
+
+  const startedAt = Date.now();
+  const aliveResults = [];
+  let idx = 0;
+
+  async function worker() {
+    while (idx < list.length) {
+      if (Date.now() - startedAt > maxBudgetMs) break;
+      const current = list[idx++];
+      const res = await probeSingleProxy(current, timeoutMs);
+      if (res.ok) aliveResults.push(res);
+    }
+  }
+
+  const slots = Math.min(concurrency, list.length);
+  await Promise.all(Array.from({ length: slots }, () => worker()));
+
+  aliveResults.sort((a, b) => a.ms - b.ms);
+  const sortedAlive = aliveResults.map((x) => x.raw);
+  const keptCount = saveProxies(sortedAlive);
+
+  return {
+    ok: true,
+    before: list.length,
+    alive: keptCount,
+    removed: Math.max(0, list.length - keptCount),
+    fastestMs: aliveResults[0]?.ms ?? null,
+    elapsedMs: Date.now() - startedAt
+  };
 }
 
 async function syncFromApis({ providerId = 'all', replace = false, customUrls = [] } = {}) {
@@ -336,6 +411,13 @@ app.post('/api/proxies/sync', requireAuth, async (req, res) => {
   res.json(result);
 });
 
+app.post('/api/proxies/test', requireAuth, async (req, res) => {
+  const concurrency = Math.min(300, Math.max(20, Number(req.body?.concurrency) || 160));
+  const timeoutMs = Math.min(3000, Math.max(600, Number(req.body?.timeoutMs) || 1400));
+  const result = await runFastProxyPrune({ concurrency, timeoutMs, maxBudgetMs: 9500 });
+  res.json(result);
+});
+
 app.post('/api/check', requireAuth, async (req, res) => {
   const username = String(req.body?.username || '').trim().toLowerCase();
   const routing = String(req.body?.routing || (req.body?.useProxy === false ? 'direct' : 'proxy')).toLowerCase();
@@ -386,7 +468,7 @@ app.post('/api/check', requireAuth, async (req, res) => {
         },
         httpAgent: agents.httpAgent,
         httpsAgent: agents.httpsAgent,
-        timeout: 8000,
+        timeout: 3500,
         validateStatus: () => true
       }
     );
@@ -394,7 +476,7 @@ app.post('/api/check', requireAuth, async (req, res) => {
     if (r.status === 429) {
       const retryAfter = Number(r.data?.retry_after) || 3;
       if (chosen) {
-        cooldowns.set(chosen, Date.now() + Math.max(5000, retryAfter * 1000));
+        cooldowns.set(chosen, Date.now() + Math.max(5000, Math.min(120000, retryAfter * 1000)));
       }
       return res.json({ username, status: 'ratelimit', retryAfter, lane });
     }
@@ -411,7 +493,7 @@ app.post('/api/check', requireAuth, async (req, res) => {
   } catch (err) {
     if (chosen) {
       badProxies.add(chosen);
-      cooldowns.set(chosen, Date.now() + 60000);
+      cooldowns.set(chosen, Date.now() + 120000);
     }
     return res.json({
       username,
